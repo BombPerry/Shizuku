@@ -13,4 +13,4 @@ Please note that this is vibe-coded and I don't really know how to code.
 
 
 Update Notes:
-v3.2: Bug fixes regarding the start-p procedure mainly regarding unathorised networks and Android 17 fixes from Nightzuku's side.
+v3.2: Bug fixes regarding the start-up procedure mainly regarding unathorised networks and Android 17 fixes from Nightzuku's side.
