@@ -367,4 +367,24 @@
     <string name="dialog_requesting_legacy_button_open_shizuku">Open Shizuku</string>
     <string name="wadb_notification_attempt_now">Attempt now</string>
 
+
+    <!-- Boot start: wireless debugging not allowed on this network -->
+    <string name="boot_start_problem_channel">Start on boot problems</string>
+    <string name="boot_start_not_allowed_title">Wireless debugging not allowed</string>
+    <string name="boot_start_not_allowed_denied">Wireless debugging was denied on this network, so Shizuku stopped switching it on. Tap Try again to be asked once more, or tick “Always allow on this network” when you allow it.</string>
+    <string name="boot_start_not_allowed_no_answer">Android asked whether to allow wireless debugging on this network, but there was no answer, so Shizuku stopped switching it on. Tap Try again to be asked once more.</string>
+    <string name="boot_start_try_again">Try again</string>
+
+    <!-- Start button: checks before starting with wireless debugging -->
+    <string name="adb_start_title">Starting with wireless debugging</string>
+    <string name="adb_start_step_wifi">Waiting for a Wi-Fi connection…\n\nWireless debugging only works on Wi-Fi.</string>
+    <string name="adb_start_step_looking">Wireless debugging is on, looking for its port…</string>
+    <string name="adb_start_step_switching">Switching wireless debugging on…</string>
+    <string name="adb_start_step_retrying">Android switched wireless debugging off again (Wi-Fi not ready yet?), trying again…</string>
+    <string name="adb_start_step_prompt">Android asks whether to allow wireless debugging on this network. Tap Allow.\n\nTick “Always allow on this network” so that the start on boot works without asking.</string>
+    <string name="adb_start_step_allowed">Allowed, looking for the port…</string>
+    <string name="adb_start_step_found">Found wireless debugging on port %1$d, starting Shizuku…</string>
+    <string name="adb_start_failed_denied">Wireless debugging wasn\'t allowed on this network, so Shizuku can\'t start this way.\n\nTap Try again to be asked once more.</string>
+    <string name="adb_start_failed_refused">Android keeps switching wireless debugging off. Check that Wi-Fi is connected and that wireless debugging can be switched on in Developer options, then tap Try again.</string>
+    <string name="adb_start_failed_no_port">Wireless debugging is on, but its port wasn\'t found. Switch wireless debugging off and on in Developer options, then tap Try again.</string>
 </resources>

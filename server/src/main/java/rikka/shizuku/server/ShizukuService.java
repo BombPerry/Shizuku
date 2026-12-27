@@ -22,6 +22,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.UserInfo;
 import android.ddm.DdmHandleAppName;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -276,11 +277,29 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
             } catch (RemoteException e) {
                 LOGGER.w(e, "grant WRITE_SECURE_SETTINGS");
             }
+            // Best effort, like Nightzuku (kerneldroid/Nightzuku 74ac135): mDNS discovery of the
+            // wireless debugging port needs NEARBY_WIFI_DEVICES (Android 13+, checked for local
+            // network access on Android 16) and ACCESS_LOCAL_NETWORK (Android 17), when the
+            // manager targets those versions. The manager also scans loopback ports without them.
+            if (Build.VERSION.SDK_INT >= 33) {
+                grantQuietly("android.permission.NEARBY_WIFI_DEVICES", callingUid);
+            }
+            if (Build.VERSION.SDK_INT >= 37) {
+                grantQuietly("android.permission.ACCESS_LOCAL_NETWORK", callingUid);
+            }
         }
         try {
             application.bindApplication(reply);
         } catch (Throwable e) {
             LOGGER.w(e, "attachApplication");
+        }
+    }
+
+    private static void grantQuietly(String permission, int callingUid) {
+        try {
+            Android17Compat.grantRuntimePermission(MANAGER_APPLICATION_ID, permission, UserHandleCompat.getUserId(callingUid));
+        } catch (Throwable e) {
+            LOGGER.w("grant " + permission + ": " + e);
         }
     }
 
@@ -454,7 +473,7 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
         List<PackageInfo> list = new ArrayList<>();
         List<Integer> users = new ArrayList<>();
         if (userId == -1) {
-            users.addAll(UserManagerApis.getUserIdsNoThrow());
+            users.addAll(Android17Compat.getUserIdsNoThrow());
         } else {
             users.add(userId);
         }
@@ -502,7 +521,7 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
     }
 
     void sendBinderToClient() {
-        for (int userId : UserManagerApis.getUserIdsNoThrow()) {
+        for (int userId : Android17Compat.getUserIdsNoThrow()) {
             sendBinderToClient(this, userId);
         }
     }
@@ -534,7 +553,7 @@ public class ShizukuService extends Service<ShizukuUserServiceManager, ShizukuCl
     }
 
     private static void sendBinderToManager(Binder binder) {
-        for (int userId : UserManagerApis.getUserIdsNoThrow()) {
+        for (int userId : Android17Compat.getUserIdsNoThrow()) {
             sendBinderToManager(binder, userId);
         }
     }

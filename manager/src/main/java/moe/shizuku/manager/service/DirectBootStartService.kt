@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.ContentResolver
 import android.content.Context
@@ -30,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import moe.shizuku.manager.R
 import moe.shizuku.manager.ShizukuSettings
@@ -39,6 +41,10 @@ import moe.shizuku.manager.adb.AdbPortHistory
 import moe.shizuku.manager.adb.AdbPortRange
 import moe.shizuku.manager.adb.AdbPortScanner
 import moe.shizuku.manager.adb.AdbStarter
+import moe.shizuku.manager.adb.WirelessDebuggingDiscovery
+import moe.shizuku.manager.adb.WirelessDebuggingDiscovery.Attempt as WirelessAttempt
+import moe.shizuku.manager.adb.WirelessDebuggingPrompt
+import kotlinx.coroutines.async
 import moe.shizuku.manager.receiver.ShizukuReceiverStarter
 import moe.shizuku.manager.starter.Starter
 import moe.shizuku.manager.utils.BootLog
@@ -89,12 +95,12 @@ class DirectBootStartService : Service() {
     private val scope = CoroutineScope(Dispatchers.IO + Job())
     private var runJob: Job? = null
 
-    /** Outcome of one attempt to switch on wireless debugging and find its port. */
-    private sealed class WirelessAttempt {
-        data class Found(val port: Int, val source: String) : WirelessAttempt()
-        object Refused : WirelessAttempt()
-        object NoPort : WirelessAttempt()
-    }
+    /** What the user did with "Allow wireless debugging on this network?". */
+    private enum class Decision { ALLOWED, DENIED, NO_ANSWER }
+
+    /** Wireless debugging wasn't allowed on this network: stop, don't hand off, don't re-ask. */
+    private class NotAllowedException(val denied: Boolean) :
+        Exception(if (denied) "wireless debugging denied on this network" else "wireless debugging not allowed (no answer)")
 
     companion object {
         private const val CHANNEL_ID = "BootStart"
@@ -138,12 +144,51 @@ class DirectBootStartService : Service() {
         private const val MARKER_PREFS = "boot_start"
         private const val MARKER_KEY = "start_sent_boot_count"
 
+        // Set when wireless debugging was denied (or not answered) in this boot, so later boot
+        // broadcasts don't ask again. "Try again" in the notification ignores it.
+        private const val NOT_ALLOWED_KEY = "wifi_debugging_not_allowed_boot_count"
+
+        // A refusal counts as "Wi-Fi info not ready yet" (retry quickly, Dimlos's finding) only
+        // early in boot, shortly after Wi-Fi came up, and a few times. Any other refusal means
+        // Android is asking the user whether to allow this network.
+        private const val EARLY_REFUSALS_MAX = 5
+        private const val EARLY_AFTER_WIFI_MS = 10_000L
+        private const val EARLY_AFTER_BOOT_MS = 180_000L
+
+        // After a refusal, how long to wait for the dialog to be reported (accessibility).
+        private const val PROMPT_CHECK_MS = 800L
+
+        // How long to wait for Allow/Deny, counting only time while the phone is unlocked
+        // (the dialog can't be answered on the lock screen).
+        private const val DECISION_TIMEOUT_MS = 60_000L
+
+        private const val PROBLEM_CHANNEL_ID = "BootStartProblem"
+        private const val PROBLEM_NOTIFICATION_ID = 1452
+
+        private const val ACTION_RETRY = "moe.shizuku.manager.action.BOOT_START_RETRY"
+
         fun start(context: Context) {
             val i = Intent(context, DirectBootStartService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(i)
             } else {
                 context.startService(i)
+            }
+        }
+
+        /** Stops a running boot start (the main screen's Start button takes over). */
+        fun cancel(context: Context) {
+            context.stopService(Intent(context, DirectBootStartService::class.java))
+            context.getSystemService(NotificationManager::class.java).cancel(PROBLEM_NOTIFICATION_ID)
+        }
+
+        private fun retryPendingIntent(context: Context): PendingIntent {
+            val i = Intent(context, DirectBootStartService::class.java).setAction(ACTION_RETRY)
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(context, PROBLEM_NOTIFICATION_ID, i, flags)
+            } else {
+                PendingIntent.getService(context, PROBLEM_NOTIFICATION_ID, i, flags)
             }
         }
     }
@@ -161,12 +206,24 @@ class DirectBootStartService : Service() {
             return START_NOT_STICKY
         }
 
+        val userRetry = intent?.action == ACTION_RETRY
         val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        log("==== new run: keyguardLocked=${km.isKeyguardLocked} userUnlocked=${isUserUnlocked()} sdk=${Build.VERSION.SDK_INT} bootCount=${currentBootCount()}")
+        log("==== new run: keyguardLocked=${km.isKeyguardLocked} userUnlocked=${isUserUnlocked()} sdk=${Build.VERSION.SDK_INT} bootCount=${currentBootCount()}" +
+                if (userRetry) " (Try again)" else "")
+        if (userRetry) {
+            notificationManager().cancel(PROBLEM_NOTIFICATION_ID)
+            clearNotAllowedThisBoot()
+        }
 
         runJob = scope.launch {
             try {
                 runStart()
+            } catch (e: NotAllowedException) {
+                // Don't hand off to AdbStartWorker: it would switch wireless debugging on again
+                // and ask once more.
+                log("stopping: ${e.message}")
+                markNotAllowedThisBoot()
+                showNotAllowedNotification(e.denied)
             } catch (e: Exception) {
                 log("run FAILED", e)
                 handOffAfterFailure()
@@ -251,20 +308,40 @@ class DirectBootStartService : Service() {
             ShizukuReceiverStarter.showPermissionErrorNotification(applicationContext)
             return false
         }
-        Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
-        Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L)
+        // Guarded: on some Android 17 builds these writes may be refused; the shell sets
+        // adb_enabled again anyway before starting the server.
+        runCatching { Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1) }
+            .onFailure { log("ADB: writing adb_enabled failed: $it") }
+        runCatching { Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L) }
+            .onFailure { log("ADB: writing adb_allowed_connection_time failed: $it") }
         log("ADB: adb_enabled=1, tcpPort=$tcpPort tcpMode=${ShizukuSettings.getTcpMode()} wifiRequired=${EnvironmentUtils.isWifiRequired()}")
 
-        val port: Int = if (!EnvironmentUtils.isWifiRequired()) {
-            log("ADB: using fixed TCP port $tcpPort, skipping Wi-Fi and mDNS")
-            tcpPort
-        } else {
-            enableWifiDebuggingAndFindPort(cr)
+        if (EnvironmentUtils.isWifiRequired() && notAllowedThisBoot()) {
+            log("ADB: wireless debugging was not allowed on this network earlier in this boot - not asking again (use Try again)")
+            return false
         }
 
-        log("ADB: connecting on port $port")
-        AdbStarter.startAdb(applicationContext, port) { line -> log("adb> ${line.trimEnd()}") }
-        return true
+        // Load the adb key while waiting for Wi-Fi and the port, not after (Nightzuku).
+        val keyLoad = scope.async {
+            runCatching { AdbStarter.loadKey() }
+                .onFailure { log("ADB: loading the adb key early failed (retried when connecting): $it") }
+                .getOrNull()
+        }
+        try {
+            val port: Int = if (!EnvironmentUtils.isWifiRequired()) {
+                log("ADB: using fixed TCP port $tcpPort, skipping Wi-Fi and mDNS")
+                tcpPort
+            } else {
+                enableWifiDebuggingAndFindPort()
+            }
+
+            val key = keyLoad.await()
+            log("ADB: connecting on port $port")
+            AdbStarter.startAdb(applicationContext, port, key) { line -> log("adb> ${line.trimEnd()}") }
+            return true
+        } finally {
+            keyLoad.cancel()
+        }
     }
 
     /**
@@ -274,9 +351,24 @@ class DirectBootStartService : Service() {
      * Android answers a refused attempt (not connected to Wi-Fi yet, or untrusted network) by
      * writing adb_wifi_enabled back to 0 right away, so a refusal is noticed within milliseconds
      * instead of after a discovery timeout.
+     *
+     * Android 17 builds that hide the setting's value (see [WirelessDebuggingDiscovery]): no
+     * refusal can be seen, so each attempt runs until its window ends; the dialog watcher
+     * ([WirelessDebuggingPrompt]) tells whether Android is asking Allow/Deny.
      */
-    private suspend fun enableWifiDebuggingAndFindPort(cr: ContentResolver): Int {
+    private suspend fun enableWifiDebuggingAndFindPort(): Int {
+        val ctx = applicationContext
+        val adbLog: (String) -> Unit = { log("ADB: $it") }
+
+        // A stale 1 from before the reboot: reset it now, while waiting for Wi-Fi, so the first
+        // attempt's write of 1 is a change Android reacts to, without a pause (Nightzuku).
+        if (WirelessDebuggingDiscovery.read(ctx) == 1) {
+            WirelessDebuggingDiscovery.write(ctx, 0, adbLog)
+            log("ADB: wireless debugging was still on from before - switched off until Wi-Fi is up")
+        }
+
         val wifiUp = awaitWifi(WIFI_WAIT_MS)
+        var wifiSeenAt = SystemClock.elapsedRealtime()
         log("ADB: Wi-Fi available=$wifiUp (waited up to ${WIFI_WAIT_MS / 1000}s)")
 
         // Scan order: measured range (Settings), then ports found at earlier boots, then the rest.
@@ -286,91 +378,194 @@ class DirectBootStartService : Service() {
         val scanOrder = AdbPortScanner.buildOrder(history, calibration, oddOnly)
         log("ADB: scan order: ${AdbPortScanner.describe(scanOrder, history, calibration, oddOnly)}")
 
-        val deadline = SystemClock.elapsedRealtime() + WIRELESS_BUDGET_MS
+        var deadline = SystemClock.elapsedRealtime() + WIRELESS_BUDGET_MS
         var attempt = 0
         var refusals = 0
         var unanswered = 0
-        while (SystemClock.elapsedRealtime() < deadline) {
-            attempt++
+        var watching = false
+        var watchTried = false
 
-            // The framework only reacts to a change, so make sure the setting is 0 first.
-            if (Settings.Global.getInt(cr, ADB_WIFI_ENABLED, 0) == 1) {
-                Settings.Global.putInt(cr, ADB_WIFI_ENABLED, 0)
-                delay(500)
-            }
-
-            val window = (DISCOVER_TIMEOUT_FIRST_MS + unanswered * DISCOVER_TIMEOUT_STEP_MS)
-                .coerceAtMost(DISCOVER_TIMEOUT_MAX_MS)
-            log("ADB: attempt $attempt - switching wireless debugging on (waiting up to ${window}ms for a port)")
-            when (val result = tryEnableWirelessDebugging(cr, window, scanOrder)) {
-                is WirelessAttempt.Found -> {
-                    log("ADB: port ${result.port} found via ${result.source} on attempt $attempt")
-                    AdbPortHistory.record(this, result.port)
-                    return result.port
+        /** Allow/Deny handling, shared by a refusal and (hidden reads) a dialog seen. */
+        suspend fun afterDialog(): Int? = when (awaitUserDecision()) {
+            Decision.ALLOWED -> {
+                log("ADB: allowed - looking for the port without switching again")
+                val found = WirelessDebuggingDiscovery.attempt(ctx, DISCOVER_TIMEOUT_MAX_MS, scanOrder, switchOn = false, log = adbLog)
+                if (found is WirelessAttempt.Found) {
+                    log("ADB: port ${found.port} found via ${found.source} after Allow")
+                    AdbPortHistory.record(this, found.port)
+                    found.port
+                } else {
+                    log("ADB: no port after Allow ($found) - trying again")
+                    deadline = maxOf(deadline, SystemClock.elapsedRealtime() + 30_000L)
+                    null
                 }
-                WirelessAttempt.Refused -> {
-                    refusals++
-                    val pause = if (refusals <= REFUSED_SHORT_RETRIES) REFUSED_RETRY_SHORT_MS else REFUSED_RETRY_LONG_MS
-                    log("ADB: refused by Android (not connected to a trusted Wi-Fi yet?), retrying in ${pause}ms")
-                    if (refusals == REFUSED_SHORT_RETRIES + 1) {
-                        log("ADB: still refused - if this keeps happening, wireless debugging may not be 'always allowed' on this network")
+            }
+            Decision.DENIED -> throw NotAllowedException(denied = true)
+            Decision.NO_ANSWER -> throw NotAllowedException(denied = false)
+        }
+
+        try {
+            while (SystemClock.elapsedRealtime() < deadline) {
+                attempt++
+                val hidden = WirelessDebuggingDiscovery.readsHidden(ctx)
+
+                // With hidden reads, only the dialog watcher can tell that Android asks.
+                // (Accessibility services only run after unlock.)
+                if (hidden && !watchTried && isUserUnlocked()) {
+                    watchTried = true
+                    watching = WirelessDebuggingPrompt.startWatching(ctx)
+                }
+
+                // After a refusal, a 1 means the user tapped Allow in the meantime: keep it and
+                // just look for the port. Switching it off and on would make Android ask again.
+                if (refusals > 0 && WirelessDebuggingDiscovery.read(ctx) == 1) {
+                    log("ADB: wireless debugging was allowed meanwhile - looking for the port without switching again")
+                    val found = WirelessDebuggingDiscovery.attempt(ctx, DISCOVER_TIMEOUT_MAX_MS, scanOrder, switchOn = false, log = adbLog)
+                    if (found is WirelessAttempt.Found) {
+                        log("ADB: port ${found.port} found via ${found.source} after Allow")
+                        AdbPortHistory.record(this, found.port)
+                        return found.port
                     }
-                    delay(pause)
-                    if (!isOnWifi()) awaitWifi(REFUSED_RETRY_LONG_MS)
+                    log("ADB: no port after Allow ($found) - trying again")
                 }
-                WirelessAttempt.NoPort -> {
-                    unanswered++
-                    log("ADB: switch stayed on, but no port within ${window}ms - retrying")
+
+                // The framework only reacts to a change, so make sure the setting is 0 first.
+                // With hidden reads its value is unknown: the first attempt writes 1 (no change if
+                // it's on already, e.g. re-enabled by Android 17 on a trusted network), later
+                // attempts switch off and on blindly.
+                val resetNeeded = if (hidden) attempt > 1 else WirelessDebuggingDiscovery.read(ctx) == 1
+                if (resetNeeded && WirelessDebuggingDiscovery.write(ctx, 0, adbLog)) delay(500)
+
+                val window = (DISCOVER_TIMEOUT_FIRST_MS + unanswered * DISCOVER_TIMEOUT_STEP_MS)
+                    .coerceAtMost(DISCOVER_TIMEOUT_MAX_MS)
+                val attemptStartedAt = SystemClock.elapsedRealtime()
+                log("ADB: attempt $attempt - switching wireless debugging on (waiting up to ${window}ms for a port)")
+                when (val result = WirelessDebuggingDiscovery.attempt(ctx, window, scanOrder, switchOn = true, log = adbLog)) {
+                    is WirelessAttempt.Found -> {
+                        log("ADB: port ${result.port} found via ${result.source} on attempt $attempt")
+                        AdbPortHistory.record(this, result.port)
+                        return result.port
+                    }
+                    WirelessAttempt.Refused -> {
+                        refusals++
+                        // Give the dialog a moment to show up and be reported.
+                        delay(PROMPT_CHECK_MS)
+                        if (!isOnWifi()) {
+                            // Refused because Wi-Fi is gone: no dialog to answer, wait for Wi-Fi.
+                            log("ADB: refused - not on Wi-Fi, waiting for it")
+                            awaitWifi(WIFI_WAIT_MS)
+                            wifiSeenAt = SystemClock.elapsedRealtime()
+                            continue
+                        }
+                        val now = SystemClock.elapsedRealtime()
+                        val promptSeen = WirelessDebuggingPrompt.shownSince(attemptStartedAt)
+                        val early = !promptSeen && refusals <= EARLY_REFUSALS_MAX &&
+                                now - wifiSeenAt < EARLY_AFTER_WIFI_MS && now < EARLY_AFTER_BOOT_MS
+                        if (early) {
+                            val pause = if (refusals <= REFUSED_SHORT_RETRIES) REFUSED_RETRY_SHORT_MS else REFUSED_RETRY_LONG_MS
+                            log("ADB: refused by Android early after Wi-Fi came up (Wi-Fi info not ready yet?), retrying in ${pause}ms")
+                            delay(pause)
+                            if (!isOnWifi()) awaitWifi(REFUSED_RETRY_LONG_MS)
+                            continue
+                        }
+
+                        // Android is asking "Allow wireless debugging on this network?". Switching it
+                        // on again now would cancel an "Allow" and ask again, so wait for the answer.
+                        log("ADB: refused - network not always allowed, waiting for Allow/Deny (dialog seen: $promptSeen)")
+                        afterDialog()?.let { return it }
+                    }
+                    WirelessAttempt.NoPort -> {
+                        if (hidden && WirelessDebuggingPrompt.shownSince(attemptStartedAt)) {
+                            log("ADB: no port, and Android asks Allow/Deny (setting hidden by Android 17) - waiting for the answer")
+                            afterDialog()?.let { return it }
+                        } else {
+                            unanswered++
+                            log("ADB: no port within ${window}ms - retrying" + if (hidden) " (setting hidden by Android 17)" else "")
+                        }
+                    }
                 }
             }
+        } finally {
+            if (watching) WirelessDebuggingPrompt.stopWatching(ctx)
         }
         throw IllegalStateException("wireless debugging port not found within ${WIRELESS_BUDGET_MS / 1000}s ($attempt attempts, $refusals refused)")
     }
 
     /**
-     * Switches adb_wifi_enabled to 1 and waits for the first of:
-     *   - Android writing it back to 0           -> Refused
-     *   - the loopback port scan finding adbd    -> Found("scan")
-     *   - mDNS advertising the TLS connect port  -> Found("mDNS")
-     *   - [timeoutMs] passing                     -> NoPort
-     * The observer is registered before the write, so a fast refusal can't be missed.
-     * (service.adb.tls.port would be quicker still, but apps can't read it: SELinux, adbd_prop.)
+     * Waits for the answer to "Allow wireless debugging on this network?":
+     *  - Allow: Android switches adb_wifi_enabled to 1 itself, so a settings observer sees it
+     *    (with Android 17's hidden reads only the tap on Allow shows it).
+     *  - Deny: nothing changes in the settings; only [WirelessDebuggingPrompt] sees the tap
+     *    (it switches the autopilot accessibility service on for the wait).
+     *  - Otherwise NO_ANSWER after [DECISION_TIMEOUT_MS] of unlocked time.
      */
-    private suspend fun tryEnableWirelessDebugging(
-        cr: ContentResolver,
-        timeoutMs: Long,
-        scanOrder: IntArray,
-    ): WirelessAttempt =
-        withTimeoutOrNull(timeoutMs) {
-            callbackFlow<WirelessAttempt> {
+    private suspend fun awaitUserDecision(): Decision {
+        val ctx = applicationContext
+        val cr = ctx.contentResolver
+        WirelessDebuggingPrompt.awaitingAnswer = true
+        val watching = WirelessDebuggingPrompt.startWatching(ctx)
+        try {
+            return callbackFlow<Decision> {
                 val observer = object : ContentObserver(null) {
                     override fun onChange(selfChange: Boolean) {
-                        if (Settings.Global.getInt(cr, ADB_WIFI_ENABLED, 0) == 0) {
-                            trySend(WirelessAttempt.Refused)
-                        }
+                        if (WirelessDebuggingDiscovery.read(ctx) == 1) trySend(Decision.ALLOWED)
                     }
                 }
-                cr.registerContentObserver(Settings.Global.getUriFor(ADB_WIFI_ENABLED), false, observer)
+                val observing = runCatching {
+                    cr.registerContentObserver(Settings.Global.getUriFor(ADB_WIFI_ENABLED), false, observer)
+                }.isSuccess
+                // Answered between the refusal and now?
+                if (WirelessDebuggingDiscovery.read(ctx) == 1) trySend(Decision.ALLOWED)
 
-                val adbMdns = AdbMdns(applicationContext, AdbMdns.TLS_CONNECT) { p ->
-                    if (p.second > 0) trySend(WirelessAttempt.Found(p.second, "mDNS"))
+                val taps = launch {
+                    WirelessDebuggingPrompt.answers.collect { answer ->
+                        trySend(if (answer == WirelessDebuggingPrompt.Answer.DENY) Decision.DENIED else Decision.ALLOWED)
+                    }
                 }
-                adbMdns.start()
-
-                val scanner = AdbPortScanner({ log("ADB: $it") }, scanOrder) { p ->
-                    trySend(WirelessAttempt.Found(p, "scan"))
+                val timeout = launch {
+                    var unlockedWaited = 0L
+                    while (isActive && unlockedWaited < DECISION_TIMEOUT_MS) {
+                        delay(1_000)
+                        if (!isKeyguardLocked()) unlockedWaited += 1_000
+                    }
+                    trySend(Decision.NO_ANSWER)
                 }
-
-                Settings.Global.putInt(cr, ADB_WIFI_ENABLED, 1)
-                scanner.start()
 
                 awaitClose {
-                    scanner.stop()
-                    adbMdns.stop()
-                    cr.unregisterContentObserver(observer)
+                    taps.cancel()
+                    timeout.cancel()
+                    if (observing) runCatching { cr.unregisterContentObserver(observer) }
                 }
-            }.first()
-        } ?: WirelessAttempt.NoPort
+            }.first().also { log("ADB: user decision: $it") }
+        } finally {
+            WirelessDebuggingPrompt.awaitingAnswer = false
+            if (watching) WirelessDebuggingPrompt.stopWatching(ctx)
+        }
+    }
+
+    private fun isKeyguardLocked(): Boolean =
+        (getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
+
+    private fun notificationManager() =
+        getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+    /** Tells the user that the boot start stopped, with "Try again". */
+    private fun showNotAllowedNotification(denied: Boolean) {
+        val nm = notificationManager()
+        nm.createNotificationChannel(
+            NotificationChannel(PROBLEM_CHANNEL_ID, getString(R.string.boot_start_problem_channel), NotificationManager.IMPORTANCE_DEFAULT)
+        )
+        val text = getString(if (denied) R.string.boot_start_not_allowed_denied else R.string.boot_start_not_allowed_no_answer)
+        val notification = NotificationCompat.Builder(this, PROBLEM_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_system_icon)
+            .setContentTitle(getString(R.string.boot_start_not_allowed_title))
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setAutoCancel(true)
+            .addAction(R.drawable.ic_server_restart, getString(R.string.boot_start_try_again), retryPendingIntent(this))
+            .build()
+        nm.notify(PROBLEM_NOTIFICATION_ID, notification)
+    }
 
     private fun isOnWifi(): Boolean = try {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -437,6 +632,20 @@ class DirectBootStartService : Service() {
         if (bootCount >= 0) markerPrefs().edit().putInt(MARKER_KEY, bootCount).commit()
     }
 
+    private fun markNotAllowedThisBoot() {
+        markerPrefs().edit().putInt(NOT_ALLOWED_KEY, currentBootCount()).commit()
+    }
+
+    private fun clearNotAllowedThisBoot() {
+        markerPrefs().edit().remove(NOT_ALLOWED_KEY).commit()
+    }
+
+    /** True if wireless debugging was denied or not answered earlier in this boot. */
+    private fun notAllowedThisBoot(): Boolean {
+        val bootCount = currentBootCount()
+        return bootCount >= 0 && markerPrefs().getInt(NOT_ALLOWED_KEY, -1) == bootCount
+    }
+
     /** true/false if known, null if the boot count isn't available on this device. */
     private fun startSentThisBoot(): Boolean? {
         val bootCount = currentBootCount()
@@ -471,6 +680,7 @@ class DirectBootStartService : Service() {
     }
 
     override fun onDestroy() {
+        if (runJob?.isActive == true) log("stopped before the run finished (cancelled)")
         scope.cancel()
         super.onDestroy()
     }

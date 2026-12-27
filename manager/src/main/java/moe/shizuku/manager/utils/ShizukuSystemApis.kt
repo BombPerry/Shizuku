@@ -2,11 +2,14 @@ package moe.shizuku.manager.utils
 
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.Context
+import android.os.IBinder
 import android.os.RemoteException
 import rikka.hidden.compat.PermissionManagerApis
 import rikka.hidden.compat.UserManagerApis
 import rikka.hidden.compat.util.SystemServiceBinder
 import rikka.shizuku.ShizukuBinderWrapper
+import rikka.shizuku.SystemServiceHelper
 import rikka.shizuku.server.util.InstalledPackagesCompat
 
 object ShizukuSystemApis {
@@ -30,9 +33,23 @@ object ShizukuSystemApis {
             }
             return users
         } catch (tr: Throwable) {
-            arrayListOf(UserInfoCompat(UserHandleCompat.myUserId(), "Owner"))
+            // Android 17 left only IUserManager.getUsers(boolean) (Nightzuku's Android 17 audit).
+            singleArgUsers() ?: arrayListOf(UserInfoCompat(UserHandleCompat.myUserId(), "Owner"))
         }
     }
+
+    /** Users via the one-argument getUsers(excludeDying) of Android 17, without partial/pre-created ones. */
+    private fun singleArgUsers(): List<UserInfoCompat>? = runCatching {
+        val binder = ShizukuBinderWrapper(SystemServiceHelper.getSystemService(Context.USER_SERVICE))
+        val um = Class.forName("android.os.IUserManager\$Stub")
+            .getMethod("asInterface", IBinder::class.java)
+            .invoke(null, binder)!!
+        val list = um.javaClass.getMethod("getUsers", Boolean::class.javaPrimitiveType).invoke(um, true) as List<*>
+        fun flag(ui: Any, name: String) = runCatching { ui.javaClass.getField(name).getBoolean(ui) }.getOrDefault(false)
+        list.filterNotNull()
+            .filter { !flag(it, "partial") && !flag(it, "preCreated") }
+            .map { UserInfoCompat(it.javaClass.getField("id").getInt(it), it.javaClass.getField("name").get(it) as String?) }
+    }.getOrNull()?.takeIf { it.isNotEmpty() }
 
     fun getUsers(useCache: Boolean = true): List<UserInfoCompat> {
         synchronized(users) {

@@ -50,8 +50,8 @@ class AdbStartWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
             val cr = applicationContext.contentResolver
 
-            Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
-            Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L)
+            runCatching { Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1) }
+            runCatching { Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L) }
 
             val tcpPort = EnvironmentUtils.getAdbTcpPort()
             if (tcpPort > 0 && !ShizukuSettings.getTcpMode()) {

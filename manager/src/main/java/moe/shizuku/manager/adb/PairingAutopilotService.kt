@@ -154,9 +154,12 @@ class PairingAutopilotService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Intentionally empty: this service is driven by an imperative coroutine
-        // (see runAutopilot) rather than reacting to individual events. Events would
-        // arrive faster than the deliberate step pacing and make the flow hard to follow.
+        // The autopilot itself is driven by an imperative coroutine (see runAutopilot) rather
+        // than reacting to individual events: events would arrive faster than the deliberate
+        // step pacing and make the flow hard to follow.
+        // The only listener is the wireless-debugging dialog watcher (System UI events), which
+        // lets the boot start tell "Allow" from "Deny".
+        event?.let { WirelessDebuggingPrompt.onEvent(applicationContext, it) }
     }
 
     override fun onInterrupt() {}

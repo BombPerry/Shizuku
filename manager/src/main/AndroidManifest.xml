@@ -68,6 +68,8 @@
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
+        <!-- Button labels of the wireless-debugging dialog (WirelessDebuggingPrompt). -->
+        <package android:name="com.android.systemui" />
     </queries>
 
     <application

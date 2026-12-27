@@ -10,6 +10,9 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import moe.shizuku.manager.R
@@ -22,7 +25,42 @@ import moe.shizuku.manager.utils.EnvironmentUtils
 import moe.shizuku.manager.utils.ShizukuStateMachine
 
 object AdbStarter {
-    suspend fun startAdb(context: Context, port: Int, log: ((String) -> Unit)? = null) {
+
+    /**
+     * Loads the adb key. The boot start calls this while it waits for Wi-Fi and passes the
+     * result to [startAdb], so the key isn't loaded only once the port is known.
+     */
+    fun loadKey(): AdbKey = runCatching { AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku") }
+        .getOrElse {
+            if (it is CancellationException) throw it
+            else throw AdbKeyException(it)
+        }
+
+    /**
+     * Runs [block] with [client] and closes the client as soon as the coroutine is cancelled.
+     * Socket calls don't react to cancellation on their own, so a cancelled start (Start
+     * button, stopped boot start) would otherwise stay blocked in connect/read.
+     * (Close-on-cancel idea from Nightzuku, kerneldroid/Nightzuku 8186499.)
+     */
+    private suspend fun <T> closingOnCancel(client: AdbClient, block: suspend () -> T): T = coroutineScope {
+        val watcher = launch {
+            try {
+                awaitCancellation()
+            } finally {
+                client.close()
+            }
+        }
+        try {
+            block()
+        } finally {
+            watcher.cancel()
+        }
+    }
+
+    /**
+     * @param key the adb key if already loaded ([loadKey]); loaded here otherwise.
+     */
+    suspend fun startAdb(context: Context, port: Int, key: AdbKey? = null, log: ((String) -> Unit)? = null) {
         suspend fun AdbClient.runCommand(cmd: String) {
             command(cmd) { log?.invoke(String(it)) }
         }
@@ -32,11 +70,7 @@ object AdbStarter {
             log?.invoke("Starting with wireless adb...\n")
         
             withContext(Dispatchers.IO) {
-                val key = runCatching { AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku") }
-                    .getOrElse {
-                        if (it is CancellationException) throw it
-                        else throw AdbKeyException(it)
-                    }
+                val key = key ?: loadKey()
 
                 var activePort = port
                 val tcpMode = ShizukuSettings.getTcpMode()
@@ -45,21 +79,23 @@ object AdbStarter {
                     log?.invoke("Connecting on port $activePort...")
 
                     AdbClient("127.0.0.1", activePort, key).use { client ->
-                        client.connect()
+                        closingOnCancel(client) {
+                            client.connect()
 
-                        log?.invoke("Successfully connected on port $activePort...")
-                        log?.invoke("\nRestarting in TCP mode port: $tcpPort")
+                            log?.invoke("Successfully connected on port $activePort...")
+                            log?.invoke("\nRestarting in TCP mode port: $tcpPort")
 
-                        activePort = tcpPort
-                        runCatching {
-                            client.command("tcpip:$activePort")
-                        }.onFailure { if (it !is EOFException && it !is SocketException) throw it } // Expected when ADB restarts in TCP mode
+                            activePort = tcpPort
+                            runCatching {
+                                client.command("tcpip:$activePort")
+                            }.onFailure { if (it !is EOFException && it !is SocketException) throw it } // Expected when ADB restarts in TCP mode
+                        }
                     }
                 }
         
                 log?.invoke("Connecting on port $activePort...")
 
-                AdbClient("127.0.0.1", activePort, key).use { client ->
+                AdbClient("127.0.0.1", activePort, key).use { client -> closingOnCancel(client) {
                     connectWithRetry(client)
                     log?.invoke("Successfully connected on port $activePort...\n")
                     // Enable USB debugging in the same shell that starts the server. This runs
@@ -67,11 +103,12 @@ object AdbStarter {
                     // install where the app itself can't write adb_enabled. Chained with ';' so a
                     // restrictive OEM refusing the write still lets the starter run.
                     client.runCommand("shell:settings put global adb_enabled 1 ; ${Starter.internalCommand}")
-                }
+                } }
             }
         } finally {
+            // Guarded: an exception here would replace the start's own result or error.
             if (context.checkSelfPermission(WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED)
-                Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 0)
+                runCatching { Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 0) }
         }
     }
 
@@ -79,12 +116,14 @@ object AdbStarter {
         runCatching {
             val cr = context.contentResolver
             if (context.checkSelfPermission(WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED) {
-                Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
-                Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L)
+                runCatching { Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1) }
+                runCatching { Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L) }
             }
-        
+
+            // Android 17 can return 0 for adb_enabled to apps although it's on (hidden reads,
+            // see Nightzuku's Android 17 audit), so only trust a 0 before Android 17.
             val adbEnabled = Settings.Global.getInt(cr, Settings.Global.ADB_ENABLED, 0)
-            if (adbEnabled == 0) throw IllegalStateException("ADB is not enabled")
+            if (adbEnabled == 0 && android.os.Build.VERSION.SDK_INT < 37) throw IllegalStateException("ADB is not enabled")
 
             ShizukuStateMachine.set(ShizukuStateMachine.State.STOPPING)
             val key = AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku")

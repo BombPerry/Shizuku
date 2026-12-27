@@ -28,7 +28,15 @@ class AdbMdns(
         if (running) return
         running = true
         if (!registered) {
-            nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+            // Can throw, e.g. SecurityException without the local-network permission when
+            // targeting Android 17. The callers also scan loopback ports, so carry on without
+            // mDNS instead of failing the whole start (Nightzuku checks this permission too).
+            try {
+                nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+            } catch (e: Exception) {
+                Log.w(TAG, "mDNS discovery not available", e)
+                running = false
+            }
         }
     }
 

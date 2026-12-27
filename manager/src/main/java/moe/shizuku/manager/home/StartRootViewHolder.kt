@@ -11,6 +11,7 @@ import moe.shizuku.manager.R
 import moe.shizuku.manager.databinding.HomeItemContainerBinding
 import moe.shizuku.manager.databinding.HomeStartRootBinding
 import moe.shizuku.manager.ktx.toHtml
+import moe.shizuku.manager.starter.StartCoordinator
 import moe.shizuku.manager.starter.StarterActivity
 import rikka.html.text.HtmlCompat
 import rikka.recyclerview.BaseViewHolder
@@ -41,6 +42,7 @@ class StartRootViewHolder(private val binding: HomeStartRootBinding, root: View)
 
     private fun onStartClicked(v: View) {
         val context = v.context
+        StartCoordinator.cancelOtherStarts(context)
         val intent = Intent(context, StarterActivity::class.java).apply {
             putExtra(StarterActivity.EXTRA_IS_ROOT, true)
         }

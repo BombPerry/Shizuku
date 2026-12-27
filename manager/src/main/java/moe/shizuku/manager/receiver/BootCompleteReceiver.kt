@@ -38,7 +38,19 @@ class BootCompleteReceiver : BroadcastReceiver() {
         }
 
         when (val mode = ShizukuSettings.getLastLaunchMode()) {
-            LaunchMethod.ADB, LaunchMethod.ROOT -> DirectBootStartService.start(context)
+            LaunchMethod.ADB, LaunchMethod.ROOT -> try {
+                DirectBootStartService.start(context)
+            } catch (e: Exception) {
+                // Android may refuse a foreground service start from a boot broadcast
+                // (ForegroundServiceStartNotAllowedException and similar; OEM policies).
+                // After unlock, fall back to the normal background start (Nightzuku does the same).
+                BootLog.log(context, "[receiver] boot service could not be started", e)
+                if (action == Intent.ACTION_BOOT_COMPLETED) {
+                    ShizukuReceiverStarter.start(context)
+                } else {
+                    BootLog.log(context, "[receiver] locked - the BOOT_COMPLETED broadcast will try again")
+                }
+            }
             else -> BootLog.log(context, "[receiver] skip: no launch mode saved yet (=$mode)")
         }
 

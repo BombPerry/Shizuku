@@ -15,17 +15,27 @@
         android:orientation="vertical">
 
         <TextView
+            android:id="@+id/message"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textAppearance="?textAppearanceBodyMedium"
             android:text="@string/dialog_adb_discovery_message" />
 
         <TextView
+            android:id="@+id/toggle_hint"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textAppearance="?textAppearanceBodyMedium"
             android:textStyle="bold"
             android:text="@string/dialog_adb_discovery_message_toggle_wireless_debugging" />
+
+        <!-- Step-by-step status when Shizuku switches wireless debugging itself. -->
+        <TextView
+            android:id="@+id/status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textAppearance="?textAppearanceBodyMedium"
+            android:visibility="gone" />
 
     </LinearLayout>
 

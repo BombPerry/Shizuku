@@ -8,9 +8,12 @@ import android.os.ServiceManager;
 import android.util.Log;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 
 import rikka.hidden.compat.PackageManagerApis;
 import rikka.hidden.compat.PermissionManagerApis;
+import rikka.hidden.compat.UserManagerApis;
 
 public class Android17Compat {
 
@@ -34,6 +37,79 @@ public class Android17Compat {
             sPackageManager = stubClass.getDeclaredMethod("asInterface", IBinder.class).invoke(null, binder);
         }
         return sPackageManager;
+    }
+
+    private static volatile Object sUserManager;
+    private static volatile Method sGetUsersSingleArgMethod;
+    private static volatile boolean sUseSingleArgGetUsers;
+
+    private static synchronized Object getUserManager() throws Exception {
+        if (sUserManager == null) {
+            IBinder binder = ServiceManager.getService("user");
+            Class<?> stubClass = Class.forName("android.os.IUserManager$Stub");
+            sUserManager = stubClass.getDeclaredMethod("asInterface", IBinder.class).invoke(null, binder);
+        }
+        return sUserManager;
+    }
+
+    /**
+     * The ids of the device's users (replaces UserManagerApis.getUserIdsNoThrow()).
+     * <p>
+     * Android 17 left only {@code IUserManager.getUsers(boolean excludeDying)}; the three-boolean
+     * call then throws NoSuchMethodError, and the old helper fell back to user 0 alone. Here the
+     * one-argument call is used instead, filtering partial and pre-created users like the
+     * three-boolean call did. (Same fix as Nightzuku's UsersCompat, kerneldroid/Nightzuku 74ac135.)
+     * Never throws; returns [0] if nothing works.
+     */
+    public static List<Integer> getUserIdsNoThrow() {
+        List<Integer> ids = new ArrayList<>();
+        try {
+            if (!sUseSingleArgGetUsers) {
+                try {
+                    for (Object ui : UserManagerApis.getUsers(true, true, true)) {
+                        ids.add(userId(ui));
+                    }
+                    return nonEmpty(ids);
+                } catch (IncompatibleClassChangeError e) {
+                    // NoSuchMethodError / AbstractMethodError: Android 17 signature.
+                    Log.i(TAG, "IUserManager.getUsers(boolean, boolean, boolean) not available, using getUsers(boolean)");
+                    sUseSingleArgGetUsers = true;
+                    ids.clear();
+                }
+            }
+            Object um = getUserManager();
+            if (sGetUsersSingleArgMethod == null) {
+                sGetUsersSingleArgMethod = um.getClass().getMethod("getUsers", boolean.class);
+            }
+            List<?> users = (List<?>) sGetUsersSingleArgMethod.invoke(um, true);
+            if (users != null) {
+                for (Object ui : users) {
+                    if (booleanField(ui, "partial") || booleanField(ui, "preCreated")) continue;
+                    ids.add(userId(ui));
+                }
+            }
+        } catch (Throwable tr) {
+            Log.w(TAG, "getUserIds failed, using user 0", tr);
+            ids.clear();
+        }
+        return nonEmpty(ids);
+    }
+
+    private static List<Integer> nonEmpty(List<Integer> ids) {
+        if (ids.isEmpty()) ids.add(0);
+        return ids;
+    }
+
+    private static int userId(Object userInfo) throws Exception {
+        return userInfo.getClass().getField("id").getInt(userInfo);
+    }
+
+    private static boolean booleanField(Object obj, String name) {
+        try {
+            return obj.getClass().getField(name).getBoolean(obj);
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     private static synchronized Object getPermissionManager() throws Exception {

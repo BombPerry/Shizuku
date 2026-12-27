@@ -29,6 +29,7 @@ import moe.shizuku.manager.home.showAccessibilityDialog
 import moe.shizuku.manager.home.startPairingAutopilot
 import moe.shizuku.manager.ktx.toHtml
 import moe.shizuku.manager.receiver.NotifCancelReceiver
+import moe.shizuku.manager.starter.StartCoordinator
 import moe.shizuku.manager.starter.StarterActivity
 import moe.shizuku.manager.utils.CustomTabsHelper
 import moe.shizuku.manager.utils.EnvironmentUtils
@@ -51,17 +52,14 @@ class StartWirelessAdbViewHolder(binding: HomeStartWirelessAdbBinding, root: Vie
         }
 
         fun start (context: Context, scope: CoroutineScope) {
-            if (ShizukuStateMachine.get() == ShizukuStateMachine.State.STARTING) {
-                Toast.makeText(context, context.getString(R.string.toast_shizuku_already_starting), Toast.LENGTH_SHORT).show()
-                return
-            }
-
-            context.sendBroadcast(Intent(context, NotifCancelReceiver::class.java))
+            // Always take over: cancel background starts (boot start, retry worker) and reset a
+            // stale "starting" state, then go through the checks below.
+            StartCoordinator.cancelOtherStarts(context)
 
             val cr = context.contentResolver
             if (context.checkSelfPermission(WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED) {
-                Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
-                Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L)
+                runCatching { Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1) }
+                runCatching { Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L) }
             }
         
             val adbEnabled = Settings.Global.getInt(cr, Settings.Global.ADB_ENABLED, 0)
